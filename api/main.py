@@ -54,6 +54,17 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"  WebSocket 服 : 未启动 ({e})")
 
+    # 重启自恢复：如果上次停止前自动交易正在运行，自动恢复巡检任务
+    try:
+        from api.services.trading_service import trading_service
+        restore_res = trading_service.restore_auto_trade()
+        if restore_res.get("restored"):
+            print(f"  自动交易恢复 : 已自动恢复 ({restore_res.get('msg')})")
+        else:
+            print(f"  自动交易恢复 : {restore_res.get('msg')}")
+    except Exception as e:
+        print(f"  自动交易恢复 : 失败 ({e})")
+
     yield
 
 

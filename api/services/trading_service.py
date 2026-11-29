@@ -56,6 +56,35 @@ def stop_cooldown_until(trigger_ts: float, bar_minutes: int, bars: int) -> float
     return float((math.floor(trigger_ts / bar_sec) + bars) * bar_sec)
 
 
+def next_bar_aligned_time(
+    now_ts: float,
+    bar_minutes: int,
+    interval_seconds: int,
+    align_to_bar: bool = True,
+    offset_seconds: int = 5,
+) -> float:
+    """计算下一次自动交易触发时间戳 (秒)。
+
+    align_to_bar=True 且 interval_seconds >= 60 时，对齐到 UTC 整周期 K 线收盘后
+    offset_seconds 秒（例如 15m 周期在 :00:05 / :15:05 / :30:05 / :45:05 触发），
+    消除固定 sleep 逐轮累积的漂移，并在 K 线刚确认收盘时第一时间执行。
+    """
+    safe_interval = max(int(interval_seconds), 1)
+    if not align_to_bar or safe_interval < 60:
+        return float(now_ts + safe_interval)
+
+    bar_sec = max(int(bar_minutes), 1) * 60
+    step_sec = bar_sec if safe_interval >= bar_sec else safe_interval
+    offset = max(0, min(int(offset_seconds), step_sec - 1))
+
+    k = math.floor((now_ts - offset) / step_sec) + 1
+    target = float(k * step_sec + offset)
+    # 防抖：若距离边界不足 1 秒（刚执行完），跳到再下一根 K 线，避免同根重复执行
+    if target - now_ts < 1.0:
+        target += step_sec
+    return target
+
+
 def clamp_target_for_stop_cooldown(
     target_sz: float,
     current_sz: float,
@@ -158,11 +187,17 @@ class AuditLog:
 class TradingService:
     """交易服务——paper / live 双模式。"""
 
-    def __init__(self):
+    def __init__(self, auto_trade_state_file: Optional[str] = None):
         self.vm = StackVM()
         self.audit = AuditLog()
         self._position_cache: dict[str, dict] = {}  # inst_id → 当前持仓状态
         self._lock = threading.Lock()
+        # 自动交易持久化状态文件路径（用于进程重启后自动恢复）
+        self._auto_trade_state_file: pathlib.Path = (
+            pathlib.Path(auto_trade_state_file)
+            if auto_trade_state_file
+            else resolve_path(getattr(Config, "AUTO_TRADE_STATE_FILE", "data/auto_trade_state.json"))
+        )
         # 合约信息缓存（ctVal 等），避免每次下单都查询
         self._instrument_cache: dict[str, dict] = {}
         # 账户持仓模式缓存："net_mode" 或 "long_short_mode"，None=未查询
@@ -1678,6 +1713,75 @@ class TradingService:
 
         return audit_data
 
+    def _save_auto_trade_state(self, running: bool, params: Optional[dict] = None) -> None:
+        """原子持久化自动交易启停状态与参数，供服务重启后自恢复。"""
+        if not getattr(Config, "AUTO_TRADE_PERSIST_STATE", True):
+            return
+        payload = {
+            "running": bool(running),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if params:
+            payload.update({
+                "strategy_path": params.get("strategy_path"),
+                "inst_id": params.get("inst_id"),
+                "capital": params.get("capital"),
+                "leverage": params.get("leverage"),
+                "bar": params.get("bar"),
+                "max_position_pct": params.get("max_position_pct"),
+                "interval_seconds": params.get("interval_seconds"),
+                "ladder_tp": params.get("ladder_tp", True),
+            })
+        try:
+            target = self._auto_trade_state_file
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_file = target.with_suffix(target.suffix + ".tmp")
+            tmp_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_file, target)
+        except Exception as e:
+            self.audit.log({"event": "auto_trade_persist_error", "error": str(e)})
+
+    def restore_auto_trade(self) -> dict:
+        """服务启动时读取持久化文件，若上次处于运行状态则自动恢复巡检循环。"""
+        if not getattr(Config, "AUTO_TRADE_PERSIST_STATE", True):
+            return {"ok": True, "restored": False, "msg": "持久化自恢复已禁用"}
+
+        target = self._auto_trade_state_file
+        if not target.exists() or not target.is_file():
+            return {"ok": True, "restored": False, "msg": "无历史自动交易状态文件"}
+
+        try:
+            saved = json.loads(target.read_text(encoding="utf-8"))
+        except Exception as e:
+            return {"ok": False, "restored": False, "msg": f"状态文件解析失败: {e}"}
+
+        if not isinstance(saved, dict) or not saved.get("running"):
+            return {"ok": True, "restored": False, "msg": "上次状态为已停止，不自动恢复"}
+
+        strategy_path = saved.get("strategy_path")
+        inst_id = saved.get("inst_id")
+        if not strategy_path or not inst_id:
+            return {"ok": False, "restored": False, "msg": "状态文件缺少 strategy_path 或 inst_id"}
+
+        res = self.start_auto_trade(
+            strategy_path=strategy_path,
+            inst_id=inst_id,
+            capital=float(saved.get("capital", Config.DEFAULT_CAPITAL)),
+            leverage=int(saved.get("leverage", Config.DEFAULT_LEVERAGE)),
+            bar=str(saved.get("bar", "1H")),
+            max_position_pct=float(saved.get("max_position_pct", Config.MAX_POSITION_PCT)),
+            interval_seconds=int(saved.get("interval_seconds", 3600)),
+            ladder_tp=bool(saved.get("ladder_tp", True)),
+            _is_restore=True,
+        )
+        return {
+            "ok": bool(res.get("ok")),
+            "restored": bool(res.get("ok")),
+            "msg": res.get("msg", ""),
+            "inst_id": inst_id,
+            "bar": saved.get("bar"),
+        }
+
     def start_auto_trade(
         self,
         strategy_path: str,
@@ -1688,8 +1792,9 @@ class TradingService:
         max_position_pct: float = 0.30,
         interval_seconds: int = 3600,
         ladder_tp: bool = True,
+        _is_restore: bool = False,
     ) -> dict:
-        """启动自动交易——按固定间隔循环执行信号。"""
+        """启动自动交易——按整周期 K 线边界（或固定间隔）循环执行信号。"""
         # 实盘安全门禁：检查策略分数
         if Config.is_live():
             try:
@@ -1703,6 +1808,7 @@ class TradingService:
             except Exception as e:
                 return {"ok": False, "msg": f"加载策略失败: {e}"}
 
+        first_delay = 3 if _is_restore else 2
         with self._lock:
             if self._auto_trade_state.get("running"):
                 return {"ok": False, "msg": "自动交易已在运行中，请先停止"}
@@ -1719,7 +1825,7 @@ class TradingService:
                 "last_ladder_tp": None,
                 "last_exit": None,
                 "last_execute_time": None,
-                "next_execute_time": time.time() + 2,  # 2 秒后首次执行
+                "next_execute_time": time.time() + first_delay,  # 首次快速校验，随后对齐 K 线边界
                 "total_executions": 0,
                 "total_orders": 0,
                 "total_skips": 0,
@@ -1728,7 +1834,22 @@ class TradingService:
                 "last_result": None,
                 "last_error": None,
                 "started_at": time.time(),
+                "restored": _is_restore,
             }
+
+        self._save_auto_trade_state(
+            running=True,
+            params={
+                "strategy_path": strategy_path,
+                "inst_id": inst_id,
+                "capital": capital,
+                "leverage": leverage,
+                "bar": bar,
+                "max_position_pct": max_position_pct,
+                "interval_seconds": interval_seconds,
+                "ladder_tp": ladder_tp,
+            },
+        )
 
         # 启动后台线程
         t = threading.Thread(target=self._auto_trade_loop, daemon=True, name="auto-trade")
@@ -1736,16 +1857,17 @@ class TradingService:
         self._auto_trade_thread = t
 
         self.audit.log({
-            "event": "auto_trade_start",
+            "event": "auto_trade_restore" if _is_restore else "auto_trade_start",
             "inst_id": inst_id,
             "strategy_path": strategy_path,
             "bar": bar,
             "interval_seconds": interval_seconds,
             "capital": capital,
             "leverage": leverage,
+            "align_to_bar": bool(getattr(Config, "AUTO_TRADE_ALIGN_TO_BAR", True)),
         })
 
-        return {"ok": True, "msg": f"自动交易已启动，间隔 {interval_seconds} 秒"}
+        return {"ok": True, "msg": f"自动交易已启动，周期 {bar}（间隔 {interval_seconds} 秒）"}
 
     def stop_auto_trade(self) -> dict:
         """停止自动交易。"""
@@ -1753,7 +1875,18 @@ class TradingService:
             if not self._auto_trade_state.get("running"):
                 return {"ok": False, "msg": "自动交易未在运行"}
             self._auto_trade_state["running"] = False
+            params_snapshot = {
+                "strategy_path": self._auto_trade_state.get("strategy_path"),
+                "inst_id": self._auto_trade_state.get("inst_id"),
+                "capital": self._auto_trade_state.get("capital"),
+                "leverage": self._auto_trade_state.get("leverage"),
+                "bar": self._auto_trade_state.get("bar"),
+                "max_position_pct": self._auto_trade_state.get("max_position_pct"),
+                "interval_seconds": self._auto_trade_state.get("interval_seconds"),
+                "ladder_tp": self._auto_trade_state.get("ladder_tp", True),
+            }
 
+        self._save_auto_trade_state(running=False, params=params_snapshot)
         self.audit.log({"event": "auto_trade_stop"})
 
         return {"ok": True, "msg": "自动交易已停止"}
@@ -1761,6 +1894,8 @@ class TradingService:
     def get_auto_trade_status(self) -> dict:
         """获取自动交易状态。"""
         state = self._auto_trade_state.copy()
+        state["align_to_bar"] = bool(getattr(Config, "AUTO_TRADE_ALIGN_TO_BAR", True))
+        state["bar_offset_seconds"] = int(getattr(Config, "AUTO_TRADE_BAR_OFFSET_SECONDS", 5))
         inst_id = state.get("inst_id")
         if inst_id:
             state["ladder_tp_ratchet"] = self._ladder_tp_ratchet.get(inst_id, 1.0)
@@ -1832,9 +1967,18 @@ class TradingService:
 
             try:
                 result = self.execute_signal(**params)
+                now_after = time.time()
+                bar_minutes = parse_bar_to_minutes(params["bar"])
+                next_ts = next_bar_aligned_time(
+                    now_ts=now_after,
+                    bar_minutes=bar_minutes,
+                    interval_seconds=interval,
+                    align_to_bar=bool(getattr(Config, "AUTO_TRADE_ALIGN_TO_BAR", True)),
+                    offset_seconds=int(getattr(Config, "AUTO_TRADE_BAR_OFFSET_SECONDS", 5)),
+                )
                 with self._lock:
-                    self._auto_trade_state["last_execute_time"] = time.time()
-                    self._auto_trade_state["next_execute_time"] = time.time() + interval
+                    self._auto_trade_state["last_execute_time"] = now_after
+                    self._auto_trade_state["next_execute_time"] = next_ts
                     self._auto_trade_state["total_executions"] += 1
 
                     # 提取信号信息

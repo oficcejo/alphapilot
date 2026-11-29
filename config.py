@@ -145,5 +145,15 @@ class Config:
     # 权益低于本金时按权益计 (回撤中自动降仓)，权益高于本金时仍按本金计。
     SIZE_ON_LIVE_EQUITY = os.getenv("SIZE_ON_LIVE_EQUITY", "1") == "1"
 
+    # 自动交易整周期 K 线对齐：每次执行后自动对齐到下一根 K 线收盘边界 + offset 秒，
+    # 避免固定 sleep 造成的分钟级漂移与晚进场滑点。
+    AUTO_TRADE_ALIGN_TO_BAR = os.getenv("AUTO_TRADE_ALIGN_TO_BAR", "1") == "1"
+    AUTO_TRADE_BAR_OFFSET_SECONDS = int(os.getenv("AUTO_TRADE_BAR_OFFSET_SECONDS", "5"))
+
+    # 自动交易状态持久化：进程或服务器重启后自动恢复重启前运行中的自动交易任务；
+    # 用户主动停止时写入 running=false，重启后不会误启。
+    AUTO_TRADE_PERSIST_STATE = os.getenv("AUTO_TRADE_PERSIST_STATE", "1") == "1"
+    AUTO_TRADE_STATE_FILE = os.getenv("AUTO_TRADE_STATE_FILE", "data/auto_trade_state.json")
+
 # ── 运行时单例 ─────────────────────────────────────────────────────────────
 cfg = Config()
