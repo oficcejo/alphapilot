@@ -85,6 +85,43 @@ def next_bar_aligned_time(
     return target
 
 
+def should_skip_rebalance(
+    delta_sz: float,
+    net_current_sz: float,
+    target_held_sz: float,
+    ct_val: float,
+    last_price: float,
+    min_notional: float,
+    min_pct: float,
+    ladder_tp_triggered: bool = False,
+) -> tuple[bool, str]:
+    """双条件微幅调仓过滤（固定名义金额 + 相对当前仓位百分比）。
+
+    仅作用于同向增减仓且未触发阶梯止盈减仓的场景；
+    全额平仓、空仓新开、多空反转、阶梯止盈均不经过此过滤。
+    """
+    if ladder_tp_triggered:
+        return False, ""
+    if not (target_held_sz * net_current_sz > 0 and abs(net_current_sz) > 0):
+        return False, ""
+
+    delta_abs = abs(delta_sz)
+    delta_notional = delta_abs * ct_val * last_price
+    rel_change = delta_abs / abs(net_current_sz)
+
+    if min_notional > 0 and delta_notional < min_notional:
+        return True, (
+            f"微幅调仓过滤：增量 {delta_abs:.4f} 张 ≈ {delta_notional:.2f} USDT"
+            f" < 金额阈值 {min_notional:.2f} USDT，维持现有持仓"
+        )
+    if min_pct > 0 and rel_change < min_pct:
+        return True, (
+            f"微幅调仓过滤：相对变动 {rel_change:.1%} ({delta_abs:.4f}/{abs(net_current_sz):.4f} 张)"
+            f" < 比例阈值 {min_pct:.0%}，维持现有持仓"
+        )
+    return False, ""
+
+
 def clamp_target_for_stop_cooldown(
     target_sz: float,
     current_sz: float,
@@ -399,6 +436,246 @@ class TradingService:
             return info
         except Exception:
             return {}
+
+    @staticmethod
+    def _format_order_sz(order_sz: float, lot_sz: float) -> str:
+        """按合约步进 lotSz 格式化下单数量字符串。"""
+        if lot_sz >= 1:
+            return str(int(round(order_sz)))
+        if lot_sz > 0:
+            lot_str = f"{lot_sz:.10f}".rstrip("0").rstrip(".")
+            lot_precision = len(lot_str.split(".")[1]) if "." in lot_str else 0
+            return f"{order_sz:.{lot_precision}f}"
+        return str(round(order_sz, 4))
+
+    def _get_best_bid_ask(self, inst_id: str) -> tuple[float, float]:
+        """获取盘口买一/卖一价（优先 WS 缓存，兜底 REST ticker）。"""
+        ticker = None
+        try:
+            ws_t = okx_ws_client.get_ticker(inst_id)
+            if ws_t and float(ws_t.get("bidPx") or 0) > 0 and float(ws_t.get("askPx") or 0) > 0:
+                ticker = ws_t
+        except Exception:
+            pass
+        if not ticker:
+            try:
+                ticker = get_public_client().get_ticker(inst_id)
+            except Exception:
+                ticker = {}
+        raw_bid = (ticker or {}).get("bidPx")
+        raw_ask = (ticker or {}).get("askPx")
+        bid_px = float(raw_bid) if isinstance(raw_bid, (int, float, str)) and str(raw_bid).strip() else 0.0
+        ask_px = float(raw_ask) if isinstance(raw_ask, (int, float, str)) and str(raw_ask).strip() else 0.0
+        return bid_px, ask_px
+
+    def _fetch_fill_avg_px(self, trade_client: OKXClient, inst_id: str, cl_ord_id: str) -> Optional[float]:
+        """查询订单实际成交均价（最多 2 次尝试，取不到返回 None）。"""
+        for attempt in range(2):
+            try:
+                px = float(trade_client.get_order(inst_id, cl_ord_id).get("avgPx") or 0.0) or None
+            except Exception:
+                px = None
+            if px:
+                return px
+            if attempt == 0:
+                time.sleep(0.2)
+        return None
+
+    def _place_order_maker_first(
+        self,
+        trade_client: OKXClient,
+        inst_id: str,
+        side: str,
+        pos_side: str,
+        order_sz: float,
+        sz_str: str,
+        cl_ord_id: str,
+        sl_price_str: Optional[str],
+        inst_info: Optional[dict],
+        lot_sz: float,
+        min_sz: float,
+    ) -> tuple[dict, Optional[float], dict]:
+        """Maker 优先下单（Post-Only 挂盘口一档，超时未成自动撤单补市价）。
+
+        返回 (order_result, fill_avg_px, exec_metrics)。
+        exec_metrics 记录 maker_sz / taker_sz / slippage_vs_init_bps 等指标，
+        便于实盘运行 3~5 天后精准核算「省下的 Maker 手续费 vs 踏空滑点」总账。
+        """
+        t0 = time.time()
+        prefer_maker = bool(getattr(Config, "PREFER_MAKER_ORDER", True))
+
+        # 纸上交易或关闭开关时直接走市价单
+        if not Config.is_live() or not prefer_maker:
+            order_result = trade_client.place_order(
+                inst_id=inst_id,
+                side=side,
+                pos_side=pos_side,
+                ord_type="market",
+                sz=sz_str,
+                td_mode="cross",
+                cl_ord_id=cl_ord_id,
+                sl_trigger_px=sl_price_str,
+            )
+            fill_avg_px = self._fetch_fill_avg_px(trade_client, inst_id, cl_ord_id) if Config.is_live() else None
+            return order_result, fill_avg_px, {
+                "mode": "market",
+                "maker_sz": 0.0,
+                "taker_sz": round(order_sz, 6),
+                "fill_avg_px": fill_avg_px,
+                "elapsed_sec": round(time.time() - t0, 2),
+            }
+
+        bid_px, ask_px = self._get_best_bid_ask(inst_id)
+        post_px = bid_px if side == "buy" else ask_px
+        init_counter_px = (ask_px if side == "buy" else bid_px) or post_px
+
+        if post_px <= 0:
+            order_result = trade_client.place_order(
+                inst_id=inst_id,
+                side=side,
+                pos_side=pos_side,
+                ord_type="market",
+                sz=sz_str,
+                td_mode="cross",
+                cl_ord_id=cl_ord_id,
+                sl_trigger_px=sl_price_str,
+            )
+            fill_avg_px = self._fetch_fill_avg_px(trade_client, inst_id, cl_ord_id)
+            return order_result, fill_avg_px, {
+                "mode": "market_no_book",
+                "maker_sz": 0.0,
+                "taker_sz": round(order_sz, 6),
+                "fill_avg_px": fill_avg_px,
+                "elapsed_sec": round(time.time() - t0, 2),
+            }
+
+        tick_sz = float(inst_info.get("tickSz", 0.01)) if inst_info else 0.01
+        tick_str = f"{tick_sz:.10f}".rstrip("0").rstrip(".")
+        tick_dec = len(tick_str.split(".")[1]) if "." in tick_str else 0
+        post_px_str = f"{post_px:.{tick_dec}f}"
+
+        maker_ord_result = None
+        maker_reject_reason = None
+        maker_sz = 0.0
+        maker_avg_px: Optional[float] = None
+        state = ""
+
+        # 1. 提交 Post-Only 限价挂单
+        try:
+            maker_ord_result = trade_client.place_order(
+                inst_id=inst_id,
+                side=side,
+                pos_side=pos_side,
+                ord_type="post_only",
+                sz=sz_str,
+                px=post_px_str,
+                td_mode="cross",
+                cl_ord_id=cl_ord_id,
+                sl_trigger_px=sl_price_str,
+            )
+        except Exception as e:
+            maker_reject_reason = str(e)
+
+        # 2. 若挂单成功，在超时窗口内轮询成交状态
+        if maker_ord_result is not None:
+            maker_ord_id = str(maker_ord_result.get("ordId") or "")
+            timeout_sec = max(0.5, float(getattr(Config, "MAKER_TIMEOUT_SECONDS", 3.0)))
+            poll_sec = max(0.1, float(getattr(Config, "MAKER_POLL_INTERVAL_SECONDS", 0.5)))
+            deadline = time.time() + timeout_sec
+            last_ord_info = {}
+
+            while True:
+                try:
+                    last_ord_info = trade_client.get_order(inst_id, cl_ord_id) or {}
+                except Exception:
+                    last_ord_info = {}
+                state = str(last_ord_info.get("state") or "")
+                if state in ("filled", "canceled"):
+                    break
+                if time.time() >= deadline:
+                    break
+                time.sleep(min(poll_sec, max(0.05, deadline - time.time())))
+
+            # 未全部成交且未被交易所自动撤销 → 主动撤单并复查最终成交量
+            if state not in ("filled", "canceled"):
+                try:
+                    trade_client.cancel_order(inst_id, ord_id=maker_ord_id, cl_ord_id=cl_ord_id)
+                except Exception:
+                    pass
+                time.sleep(0.15)
+                try:
+                    last_ord_info = trade_client.get_order(inst_id, cl_ord_id) or last_ord_info
+                except Exception:
+                    pass
+                state = str(last_ord_info.get("state") or state)
+
+            maker_sz = float(last_ord_info.get("accFillSz") or 0.0)
+            maker_avg_px = float(last_ord_info.get("avgPx") or 0.0) or (post_px if maker_sz > 0 else None)
+
+        # 3. 若存在未成交余量（且 >= min_sz），转市价补齐
+        rem_sz = round(max(0.0, order_sz - maker_sz), 8)
+        taker_sz = 0.0
+        taker_avg_px: Optional[float] = None
+        taker_ord_result = None
+
+        if rem_sz >= min_sz and rem_sz > 0:
+            rem_sz_str = self._format_order_sz(rem_sz, lot_sz)
+            fallback_cl_id = f"{cl_ord_id[:29]}m"
+            taker_ord_result = trade_client.place_order(
+                inst_id=inst_id,
+                side=side,
+                pos_side=pos_side,
+                ord_type="market",
+                sz=rem_sz_str,
+                td_mode="cross",
+                cl_ord_id=fallback_cl_id,
+                sl_trigger_px=sl_price_str,
+            )
+            taker_sz = rem_sz
+            taker_avg_px = self._fetch_fill_avg_px(trade_client, inst_id, fallback_cl_id)
+
+        # 4. 计算加权成交均价与相对初始市价对手盘的滑点 (bps，负值=优于直接市价)
+        total_filled = maker_sz + taker_sz
+        if maker_sz > 0 and taker_sz > 0 and maker_avg_px and taker_avg_px:
+            fill_avg_px: Optional[float] = (maker_sz * maker_avg_px + taker_sz * taker_avg_px) / total_filled
+        elif maker_sz > 0 and maker_avg_px:
+            fill_avg_px = maker_avg_px
+        else:
+            fill_avg_px = taker_avg_px
+
+        slippage_vs_init_bps: Optional[float] = None
+        if fill_avg_px and init_counter_px > 0:
+            if side == "buy":
+                slippage_vs_init_bps = round((fill_avg_px - init_counter_px) / init_counter_px * 10000.0, 2)
+            else:
+                slippage_vs_init_bps = round((init_counter_px - fill_avg_px) / init_counter_px * 10000.0, 2)
+
+        if maker_sz > 0 and taker_sz == 0:
+            mode = "maker_full"
+            primary_result = maker_ord_result or {"live": True}
+        elif maker_sz > 0 and taker_sz > 0:
+            mode = "maker_partial_taker_fallback"
+            primary_result = taker_ord_result or maker_ord_result or {"live": True}
+        else:
+            mode = "taker_fallback"
+            primary_result = taker_ord_result or {"live": True}
+
+        exec_metrics = {
+            "mode": mode,
+            "post_px": post_px,
+            "init_counter_px": init_counter_px,
+            "maker_sz": round(maker_sz, 6),
+            "maker_avg_px": maker_avg_px,
+            "taker_sz": round(taker_sz, 6),
+            "taker_avg_px": taker_avg_px,
+            "fill_avg_px": round(fill_avg_px, 6) if fill_avg_px else None,
+            "slippage_vs_init_bps": slippage_vs_init_bps,
+            "elapsed_sec": round(time.time() - t0, 2),
+        }
+        if maker_reject_reason:
+            exec_metrics["maker_reject_reason"] = maker_reject_reason
+
+        return primary_result, fill_avg_px, exec_metrics
 
     def _get_pos_mode(self) -> str:
         """获取账户持仓模式（带缓存）。"""
@@ -1123,24 +1400,31 @@ class TradingService:
                 "reason": f"持仓 ({net_current_sz:.4f}) 已达到目标 ({target_held_sz:.4f})，维持现有持仓",
                 "live": False,
             }
-        elif (
-            Config.MIN_REBALANCE_NOTIONAL > 0
-            and target_held_sz * net_current_sz > 0
-            and abs(delta_sz) * ct_val * last_price < Config.MIN_REBALANCE_NOTIONAL
-        ):
-            # 状态 3.5: 微幅调仓过滤 (HOLD) —— 同向增减仓的增量名义价值低于阈值时跳过下单，
-            # 避免信号微小抖动（如 -0.397 → -0.394）触发的噪声调仓空耗手续费。
-            # 按名义价值 (张数 × ctVal × 最新价) 过滤，天然适配各币种合约面值差异；
-            # 全额平仓(状态1)、新开仓与反转(状态4)不经过此分支，出场与信号跟随不受影响；
-            # 被跳过的增量会在后续 bar 随信号目标自然累积，超过阈值后一并补齐。
-            delta_notional = abs(delta_sz) * ct_val * last_price
+        elif should_skip_rebalance(
+            delta_sz=delta_sz,
+            net_current_sz=net_current_sz,
+            target_held_sz=target_held_sz,
+            ct_val=ct_val,
+            last_price=last_price,
+            min_notional=Config.MIN_REBALANCE_NOTIONAL,
+            min_pct=getattr(Config, "MIN_REBALANCE_PCT", 0.08),
+            ladder_tp_triggered=bool(ladder_tp_diag.get("triggered")),
+        )[0]:
+            # 状态 3.5: 双条件微幅调仓过滤 (HOLD) —— 固定名义金额 + 相对当前仓位百分比
+            _, skip_reason = should_skip_rebalance(
+                delta_sz=delta_sz,
+                net_current_sz=net_current_sz,
+                target_held_sz=target_held_sz,
+                ct_val=ct_val,
+                last_price=last_price,
+                min_notional=Config.MIN_REBALANCE_NOTIONAL,
+                min_pct=getattr(Config, "MIN_REBALANCE_PCT", 0.08),
+                ladder_tp_triggered=bool(ladder_tp_diag.get("triggered")),
+            )
             order_result = {
                 "action": "HOLD",
                 "skipped": True,
-                "reason": (
-                    f"微幅调仓过滤：增量 {abs(delta_sz):.4f} 张 ≈ {delta_notional:.2f} USDT"
-                    f" < 阈值 {Config.MIN_REBALANCE_NOTIONAL:.2f} USDT，维持现有持仓"
-                ),
+                "reason": skip_reason,
                 "live": False,
             }
         else:
@@ -1249,34 +1533,25 @@ class TradingService:
                 except Exception:
                     pass
 
-                order_result = trade_client.place_order(
+                order_result, fill_avg_px, exec_metrics = self._place_order_maker_first(
+                    trade_client=trade_client,
                     inst_id=inst_id,
                     side=order_side,
                     pos_side=order_pos_side,
-                    ord_type="market",
-                    sz=sz_str,
-                    td_mode="cross",
+                    order_sz=order_sz,
+                    sz_str=sz_str,
                     cl_ord_id=cl_ord_id,
-                    sl_trigger_px=sl_price_str,
+                    sl_price_str=sl_price_str,
+                    inst_info=inst_info,
+                    lot_sz=lot_sz,
+                    min_sz=min_sz,
                 )
 
-                # 实际成交均价：仅用于审计与持仓缓存 (审计里的 last_price 是信号用的收盘价，
-                # 快行情下与成交价相差明显)，取不到不影响交易
-                fill_avg_px = None
-                if Config.is_live():
-                    for attempt in range(2):
-                        try:
-                            fill_avg_px = float(trade_client.get_order(inst_id, cl_ord_id).get("avgPx") or 0.0) or None
-                        except Exception:
-                            fill_avg_px = None
-                        if fill_avg_px:
-                            break
-                        if attempt == 0:
-                            time.sleep(0.2)
                 if isinstance(order_result, dict):
                     order_result["fill_avg_px"] = fill_avg_px
                     order_result["sl_anchor_px"] = sl_anchor_px if sl_price_str else None
                     order_result["sl_anchor_source"] = sl_anchor_source if sl_price_str else None
+                    order_result["exec_metrics"] = exec_metrics
 
                 # 更新持仓缓存
                 with self._lock:

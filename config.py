@@ -155,5 +155,16 @@ class Config:
     AUTO_TRADE_PERSIST_STATE = os.getenv("AUTO_TRADE_PERSIST_STATE", "1") == "1"
     AUTO_TRADE_STATE_FILE = os.getenv("AUTO_TRADE_STATE_FILE", "data/auto_trade_state.json")
 
+    # 相对仓位微幅调仓过滤比例（与 MIN_REBALANCE_NOTIONAL 构成双条件）：
+    # 同向增减仓时，若增量名义价值 < MIN_REBALANCE_NOTIONAL 或 |delta_sz|/|current_sz| < MIN_REBALANCE_PCT，
+    # 则跳过下单，减少大资金账号高频碎单手续费；全平/新开/反转/阶梯止盈不受此过滤。
+    MIN_REBALANCE_PCT = float(os.getenv("MIN_REBALANCE_PCT", "0.08"))
+
+    # Maker 优先下单（Post-Only 限价挂盘口一档，超时未成自动撤单补市价）：
+    # 仅用于常规开仓/调仓，紧急止损与单日风控清仓强制走市价；设为 0 可一键切回纯市价。
+    PREFER_MAKER_ORDER = os.getenv("PREFER_MAKER_ORDER", "1") == "1"
+    MAKER_TIMEOUT_SECONDS = float(os.getenv("MAKER_TIMEOUT_SECONDS", "3.0"))
+    MAKER_POLL_INTERVAL_SECONDS = float(os.getenv("MAKER_POLL_INTERVAL_SECONDS", "0.5"))
+
 # ── 运行时单例 ─────────────────────────────────────────────────────────────
 cfg = Config()

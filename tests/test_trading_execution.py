@@ -1043,8 +1043,9 @@ def test_min_rebalance_threshold_disabled_when_zero(mock_trading_service):
     mock_client = MagicMock()
     mock_client.place_order.return_value = {"clOrdId": "ap123", "tag": "c314b0aecb5bBCDE", "live": True}
 
-    with patch.object(Config, "MIN_REBALANCE_NOTIONAL", 0.0):
-        # 与 dust 用例相同: delta -0.02 张 = 12.8 USDT, 但阈值关闭 → 正常下单
+    with patch.object(Config, "MIN_REBALANCE_NOTIONAL", 0.0), \
+         patch.object(Config, "MIN_REBALANCE_PCT", 0.0):
+        # 与 dust 用例相同: delta -0.02 张 = 12.8 USDT, 但双阈值均关闭 → 正常下单
         res = _run_btc_execute(service, mock_client, signal=-0.1368, current_short_sz=0.30)
 
     assert res["order"].get("skipped") is not True

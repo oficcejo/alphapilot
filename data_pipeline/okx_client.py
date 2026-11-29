@@ -597,7 +597,7 @@ class OKXClient:
             "ordType": ord_type,
             "sz": str(sz),
         }
-        if ord_type == "limit" and px:
+        if ord_type in ("limit", "post_only") and px:
             body_dict["px"] = str(px)
         if cl_ord_id:
             body_dict["clOrdId"] = cl_ord_id
@@ -632,6 +632,36 @@ class OKXClient:
         result["broker_tag"] = broker_tag
         result["live"] = True
         return result
+
+    def cancel_order(
+        self,
+        inst_id: str,
+        ord_id: str = "",
+        cl_ord_id: str = "",
+    ) -> dict:
+        """撤销未成交订单（用于 Post-Only 挂单超时撤单）。"""
+        if not Config.is_live():
+            return {
+                "simulated": True,
+                "inst_id": inst_id,
+                "ord_id": ord_id,
+                "cl_ord_id": cl_ord_id,
+                "sCode": "0",
+                "msg": "PAPER — 模拟撤单",
+            }
+        body_dict = {"instId": inst_id}
+        if ord_id:
+            body_dict["ordId"] = str(ord_id)
+        elif cl_ord_id:
+            body_dict["clOrdId"] = str(cl_ord_id)
+        body = json.dumps(body_dict)
+        path = "/api/v5/trade/cancel-order"
+        headers = self._auth_headers("POST", path, body)
+        url = self.base_url + path
+        resp = self._session.post(url, headers=headers, data=body, timeout=10)
+        data = self._parse_response(resp, f"OKX 撤单 ({inst_id})")
+        items = data.get("data", [])
+        return items[0] if items else {}
 
     def close_position(
         self,
