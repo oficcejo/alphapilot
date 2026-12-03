@@ -78,7 +78,10 @@ class TestAutoTradePersistenceAndRestore:
     """自动交易持久化与重启自恢复测试。"""
 
     def _make_service(self, tmp_path: pathlib.Path) -> TradingService:
-        svc = TradingService(auto_trade_state_file=str(tmp_path / "auto_trade_state.json"))
+        svc = TradingService(
+            auto_trade_state_file=str(tmp_path / "auto_trade_state.json"),
+            auto_trade_snapshot_file=str(tmp_path / "active_live_strategy.json"),
+        )
         svc.audit.log_path = tmp_path / "audit.jsonl"
         return svc
 
@@ -172,3 +175,92 @@ class TestAutoTradePersistenceAndRestore:
             )
         assert not (tmp_path / "auto_trade_state.json").exists()
         assert svc.restore_auto_trade()["restored"] is False
+
+
+class TestLiveStrategySnapshotLock:
+    """实盘策略快照锁定防训练覆盖测试。"""
+
+    def _make_service(self, tmp_path: pathlib.Path) -> TradingService:
+        svc = TradingService(
+            auto_trade_state_file=str(tmp_path / "auto_trade_state.json"),
+            auto_trade_snapshot_file=str(tmp_path / "active_live_strategy.json"),
+        )
+        svc.audit.log_path = tmp_path / "audit.jsonl"
+        return svc
+
+    def test_snapshot_protects_live_and_restore_from_training_overwrite(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Config, "TRADING_MODE", "paper")
+        monkeypatch.setattr(Config, "AUTO_TRADE_PERSIST_STATE", True)
+        monkeypatch.setattr(Config, "AUTO_TRADE_SNAPSHOT_STRATEGY", True)
+
+        strat_file = tmp_path / "best_BTC-USDT-SWAP_15m.json"
+        strat_file.write_text(json.dumps({
+            "symbol": "BTC-USDT-SWAP",
+            "timeframe": "15m",
+            "formula": [66, 113, 147],
+            "best_score": 5.39,
+        }), encoding="utf-8")
+
+        svc1 = self._make_service(tmp_path)
+        with patch.object(threading.Thread, "start", return_value=None):
+            res = svc1.start_auto_trade(
+                strategy_path=str(strat_file),
+                inst_id="BTC-USDT-SWAP",
+                bar="15m",
+                interval_seconds=900,
+            )
+        assert res["ok"] is True
+        st1 = svc1.get_auto_trade_status()
+        assert st1["snapshot_locked"] is True
+        snap_path = pathlib.Path(st1["effective_strategy_path"])
+        assert snap_path.exists()
+        assert snap_path != strat_file
+
+        # 模拟后台训练刷出新高分，原地覆盖原始 strategies/best_BTC-USDT-SWAP_15m.json
+        strat_file.write_text(json.dumps({
+            "symbol": "BTC-USDT-SWAP",
+            "timeframe": "15m",
+            "formula": [44, 22, 95],
+            "best_score": 7.12,
+        }), encoding="utf-8")
+
+        # 实盘锁定的快照内容必须纹丝不动，仍为 5.39 老策略
+        locked = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert locked["formula"] == [66, 113, 147]
+        assert locked["best_score"] == 5.39
+
+        # 即使此时进程意外重启并自恢复，也必须继续沿用已锁定的 5.39 快照，不能误切到训练中间产物
+        svc2 = self._make_service(tmp_path)
+        with patch.object(threading.Thread, "start", return_value=None):
+            restore_res = svc2.restore_auto_trade()
+        assert restore_res["restored"] is True
+        locked_after_restore = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert locked_after_restore["formula"] == [66, 113, 147]
+        assert locked_after_restore["best_score"] == 5.39
+
+        # 用户主动停止并重新手动启动后，才会显式刷新快照至 7.12 新策略
+        svc2.stop_auto_trade()
+        with patch.object(threading.Thread, "start", return_value=None):
+            svc2.start_auto_trade(
+                strategy_path=str(strat_file),
+                inst_id="BTC-USDT-SWAP",
+                bar="15m",
+                interval_seconds=900,
+            )
+        refreshed = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert refreshed["formula"] == [44, 22, 95]
+        assert refreshed["best_score"] == 7.12
+
+    def test_snapshot_disabled_flag(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Config, "TRADING_MODE", "paper")
+        monkeypatch.setattr(Config, "AUTO_TRADE_SNAPSHOT_STRATEGY", False)
+        strat_file = tmp_path / "best_BTC-USDT-SWAP_15m.json"
+        strat_file.write_text(json.dumps({"formula": [1, 2], "best_score": 5.0}), encoding="utf-8")
+
+        svc = self._make_service(tmp_path)
+        with patch.object(threading.Thread, "start", return_value=None):
+            svc.start_auto_trade(strategy_path=str(strat_file), inst_id="BTC-USDT-SWAP")
+        st = svc.get_auto_trade_status()
+        assert st["snapshot_locked"] is False
+        assert st["effective_strategy_path"] == str(strat_file)
+

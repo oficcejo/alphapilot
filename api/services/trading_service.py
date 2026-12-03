@@ -224,7 +224,11 @@ class AuditLog:
 class TradingService:
     """交易服务——paper / live 双模式。"""
 
-    def __init__(self, auto_trade_state_file: Optional[str] = None):
+    def __init__(
+        self,
+        auto_trade_state_file: Optional[str] = None,
+        auto_trade_snapshot_file: Optional[str] = None,
+    ):
         self.vm = StackVM()
         self.audit = AuditLog()
         self._position_cache: dict[str, dict] = {}  # inst_id → 当前持仓状态
@@ -234,6 +238,12 @@ class TradingService:
             pathlib.Path(auto_trade_state_file)
             if auto_trade_state_file
             else resolve_path(getattr(Config, "AUTO_TRADE_STATE_FILE", "data/auto_trade_state.json"))
+        )
+        # 实盘策略独立快照文件路径（防止后台训练原地覆盖正在运行的策略文件）
+        self._auto_trade_snapshot_file: pathlib.Path = (
+            pathlib.Path(auto_trade_snapshot_file)
+            if auto_trade_snapshot_file
+            else resolve_path(getattr(Config, "AUTO_TRADE_SNAPSHOT_FILE", "data/active_live_strategy.json"))
         )
         # 合约信息缓存（ctVal 等），避免每次下单都查询
         self._instrument_cache: dict[str, dict] = {}
@@ -1988,6 +1998,40 @@ class TradingService:
 
         return audit_data
 
+    def _snapshot_strategy_for_auto_trade(
+        self,
+        strategy_path: str,
+        reuse_existing: bool = False,
+    ) -> tuple[str, bool]:
+        """将自动交易使用的策略冻结拷贝到独立快照文件。
+
+        防止后台重训同名币种/周期时原地覆盖 strategies/best_*.json 导致实盘被静默热切换。
+        reuse_existing=True 用于重启自恢复：若已有有效快照则优先沿用，避免重启时误切到训练中间产物。
+        """
+        if not getattr(Config, "AUTO_TRADE_SNAPSHOT_STRATEGY", True):
+            return strategy_path, False
+
+        snap = self._auto_trade_snapshot_file
+        if reuse_existing and snap.exists() and snap.is_file():
+            try:
+                existing = load_strategy(str(snap))
+                if isinstance(existing, dict) and existing.get("formula"):
+                    return str(snap), True
+            except Exception:
+                pass
+
+        try:
+            st = dict(load_strategy(strategy_path))
+            st["_snapshot_source"] = str(strategy_path)
+            st["_snapshot_at"] = datetime.now(timezone.utc).isoformat()
+            snap.parent.mkdir(parents=True, exist_ok=True)
+            tmp_file = snap.with_suffix(snap.suffix + ".tmp")
+            tmp_file.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_file, snap)
+            return str(snap), True
+        except Exception:
+            return strategy_path, False
+
     def _save_auto_trade_state(self, running: bool, params: Optional[dict] = None) -> None:
         """原子持久化自动交易启停状态与参数，供服务重启后自恢复。"""
         if not getattr(Config, "AUTO_TRADE_PERSIST_STATE", True):
@@ -2070,10 +2114,15 @@ class TradingService:
         _is_restore: bool = False,
     ) -> dict:
         """启动自动交易——按整周期 K 线边界（或固定间隔）循环执行信号。"""
-        # 实盘安全门禁：检查策略分数
+        effective_strategy_path, snapshot_locked = self._snapshot_strategy_for_auto_trade(
+            strategy_path=strategy_path,
+            reuse_existing=_is_restore,
+        )
+
+        # 实盘安全门禁：检查策略分数（校验实际锁定执行的策略快照）
         if Config.is_live():
             try:
-                st = load_strategy(strategy_path)
+                st = load_strategy(effective_strategy_path)
                 score = st.get("best_score")
                 if score is None or score <= 0:
                     return {
@@ -2090,6 +2139,8 @@ class TradingService:
             self._auto_trade_state = {
                 "running": True,
                 "strategy_path": strategy_path,
+                "effective_strategy_path": effective_strategy_path,
+                "snapshot_locked": snapshot_locked,
                 "inst_id": inst_id,
                 "capital": capital,
                 "leverage": leverage,
@@ -2135,6 +2186,8 @@ class TradingService:
             "event": "auto_trade_restore" if _is_restore else "auto_trade_start",
             "inst_id": inst_id,
             "strategy_path": strategy_path,
+            "effective_strategy_path": effective_strategy_path,
+            "snapshot_locked": snapshot_locked,
             "bar": bar,
             "interval_seconds": interval_seconds,
             "capital": capital,
@@ -2231,7 +2284,7 @@ class TradingService:
                 if not self._auto_trade_state.get("running"):
                     break
                 params = {
-                    "strategy_path": self._auto_trade_state["strategy_path"],
+                    "strategy_path": self._auto_trade_state.get("effective_strategy_path") or self._auto_trade_state["strategy_path"],
                     "inst_id": self._auto_trade_state["inst_id"],
                     "capital": self._auto_trade_state["capital"],
                     "leverage": self._auto_trade_state["leverage"],

@@ -155,6 +155,11 @@ class Config:
     AUTO_TRADE_PERSIST_STATE = os.getenv("AUTO_TRADE_PERSIST_STATE", "1") == "1"
     AUTO_TRADE_STATE_FILE = os.getenv("AUTO_TRADE_STATE_FILE", "data/auto_trade_state.json")
 
+    # 实盘策略快照锁定：启动自动交易时将目标策略冻结拷贝至独立快照文件，
+    # 防止后台重训同名币种/周期时原地覆盖 strategies/best_*.json 导致实盘静默热切换。
+    AUTO_TRADE_SNAPSHOT_STRATEGY = os.getenv("AUTO_TRADE_SNAPSHOT_STRATEGY", "1") == "1"
+    AUTO_TRADE_SNAPSHOT_FILE = os.getenv("AUTO_TRADE_SNAPSHOT_FILE", "data/active_live_strategy.json")
+
     # 相对仓位微幅调仓过滤比例（与 MIN_REBALANCE_NOTIONAL 构成双条件）：
     # 同向增减仓时，若增量名义价值 < MIN_REBALANCE_NOTIONAL 或 |delta_sz|/|current_sz| < MIN_REBALANCE_PCT，
     # 则跳过下单，减少大资金账号高频碎单手续费；全平/新开/反转/阶梯止盈不受此过滤。
